@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Status Aging</title>
+<style>
+:root{--bg:#F7F6FC;--card:#fff;--line:#ECE9F6;--ink:#1E1B3A;--mut:#6B6785;--pri:#5B3CDD;--soft:#EEEAFE}
+*{box-sizing:border-box}body{margin:0;font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:14px 20px;background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+h1{font-size:18px;margin:0 12px 0 0}input[type=search],select{height:34px;padding:0 10px;border:2px solid #E4E0F2;border-radius:8px;font:inherit}
+button{height:34px;padding:0 14px;border:0;border-radius:8px;font:inherit;font-weight:600;cursor:pointer;background:var(--soft);color:var(--pri)}
+button.p{background:var(--pri);color:#fff}button:disabled{opacity:.5;cursor:default}
+main{padding:16px 20px;max-width:1300px;margin:auto}#msg{padding:8px 20px;color:var(--mut)}#msg.err{color:#C9372C}
+.epic{background:var(--card);border:1px solid var(--line);border-radius:12px;margin-bottom:14px;overflow:hidden}
+.eh{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#FBFAFF;border-bottom:1px solid var(--line);font-weight:700}
+.eh small{color:var(--mut);font-weight:500}table{width:100%;border-collapse:collapse}
+td,th{padding:8px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{font-size:12px;color:var(--mut);font-weight:600}
+tr.sel{background:#FBFAFF}tr:last-child td{border-bottom:0}a{color:var(--ink);font-weight:700;text-decoration:none}a:hover{color:var(--pri)}
+.l{display:inline-block;padding:1px 8px;border-radius:6px;font-size:12px;font-weight:700;background:#F0EEF7;color:#5E5A78}
+/* backlog / not started: grey */
+.s-New,.s-ToDo,.s-Readyforwork,.s-ApprovedandReady{background:#F0EEF7;color:#5E5A78}
+/* active work: teal */
+.s-InProgress,.s-Resolved,.s-Built{background:#E0F6F2;color:#0B6B5F}
+/* review: purple */
+.s-InReview,.s-POReview,.s-CompletedImplementation{background:#EEEAFE;color:#5B3CDD}
+/* testing: blue */
+.s-TestingReady,.s-Testing{background:#E8F0FE;color:#2453B8}
+/* release pipeline: amber */
+.s-ReadyforApproval,.s-StagingReady,.s-ProductionReady{background:#FFF3D6;color:#8A5A00}
+/* closed: green; closed-with-exception: red / orange */
+.s-Done{background:#E3F5E8;color:#1F7A3A}.s-Rejected{background:#FDE7E5;color:#C9372C}
+.s-RiskAcceptance,.s-Deviated{background:#FFE9D6;color:#B5530A}
+.age{color:var(--mut);font-size:12px;white-space:nowrap}.age b{color:var(--ink)}
+#pager{display:flex;gap:10px;align-items:center;justify-content:center;padding:6px 0 24px;color:var(--mut)}
+#sync{height:4px;background:var(--soft);display:none}#sync i{display:block;height:100%;width:0;background:var(--pri);transition:width .3s}
+</style></head><body>
+<header><h1>Status Aging</h1>
+<input type="search" id="q" placeholder="Search key, summary, epic…" size="30">
+<select id="st"><option value="">All statuses</option></select>
+<button id="all">Select all matching</button><button id="none">Clear</button>
+<span style="flex:1"></span><span id="cnt" style="color:var(--mut)"></span>
+<button id="re">Sync with Jira</button></header>
+<div id="sync"><i></i></div><div id="msg">Loading…</div><main id="main"></main>
+<div id="pager"><button id="prev">‹ Prev</button><span id="pg"></span><button id="next">Next ›</button>
+<select id="size"><option>25</option><option selected>50</option><option>100</option></select> per page</div>
+<script>
+let ST=[];  // status list comes from the server (all UNIGY statuses, plus any new ones found in the data)
+const $=id=>document.getElementById(id),sel=new Set();
+let page=1,pages=1,J="",timer=null,wasSyncing=false;
+const cls=s=>"s-"+s.replace(/ /g,""),esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const msg=(t,e)=>{$("msg").textContent=t;$("msg").className=e?"err":""};
+const qs=extra=>new URLSearchParams({q:$("q").value,status:$("st").value,page,size:$("size").value,...extra});
+async function get(extra){const r=await(await fetch("/api/tickets?"+qs(extra))).json();if(r.error)throw r.error;return r}
+function syncBar(s){const on=s.running;$("sync").style.display=on?"block":"none";
+ $("sync").firstChild.style.width=(s.total?100*s.done/s.total:5)+"%";
+ if(s.error)msg("Sync failed: "+s.error,1);else if(on)msg(`${s.phase||"Syncing"}${s.total?` ${s.done}/${s.total}`:"…"} — you can browse meanwhile`);
+ else if(wasSyncing)msg("");
+ return on}
+function fillStatuses(list){if(list.join()===ST.join())return;ST=list;const cur=$("st").value;
+ $("st").length=1;ST.forEach(s=>$("st").add(new Option(s,s)));$("st").value=cur}
+async function load(){try{const r=await get();page=r.page;pages=r.pages;J=r.jira_url;fillStatuses(r.statuses);draw(r);
+ const on=syncBar(r.sync);if(on||wasSyncing){clearTimeout(timer);timer=setTimeout(load,on?1500:0)}wasSyncing=on;
+ if(!on&&!r.sync.error&&!r.all)msg("No tickets found.")}catch(e){msg(e,1)}}
+const age=t=>!t.stages?'<span class="age">loading history…</span>':ST.filter(s=>t.stages[s].days!=null).map(s=>`${s} <b>${t.stages[s].days}d</b>`).join(" · ");
+function draw(r){
+ $("main").innerHTML=r.groups.map(g=>{const e=g.epic,all=g.keys.length&&g.keys.every(k=>sel.has(k));
+  return `<section class="epic"><div class="eh">${e?`<input type="checkbox" title="Select the epic and all its tickets" data-grp="${g.keys.join(",")}" ${all?"checked":""}>
+   <span>${e.key} · ${esc(e.summary)}</span><span class="l ${cls(e.status)}">${e.status}</span><small>${g.keys.length-1} ticket${g.keys.length==2?"":"s"}</small>`:"<span>No epic</span>"}</div>
+   <table><tr><th></th><th>Ticket</th><th>Summary</th><th>Status</th><th>Days per status</th></tr>${g.rows.map(row).join("")}</table></section>`}).join("")||"<p>No tickets match.</p>";
+ $("pg").textContent=`Page ${r.page} of ${r.pages} · ${r.total} ticket${r.total==1?"":"s"}`;
+ $("prev").disabled=r.page<=1;$("next").disabled=r.page>=r.pages;cnt()}
+const row=t=>`<tr class="${sel.has(t.key)?"sel":""}"><td><input type="checkbox" data-k="${t.key}" ${sel.has(t.key)?"checked":""}></td>
+ <td><a href="${J}/browse/${t.key}" target="_blank">${t.key}</a></td><td>${esc(t.summary)}</td><td><span class="l ${cls(t.status)}">${t.status}</span></td><td class="age">${age(t)}</td></tr>`;
+function cnt(){$("cnt").textContent=sel.size+" selected"}
+$("main").onchange=e=>{const c=e.target,ks=c.dataset.grp?c.dataset.grp.split(","):[c.dataset.k];ks.forEach(k=>c.checked?sel.add(k):sel.delete(k));load()};
+let deb;const reset=()=>{clearTimeout(deb);deb=setTimeout(()=>{page=1;load()},300)};
+$("q").oninput=reset;$("st").onchange=reset;$("size").onchange=reset;
+$("prev").onclick=()=>{page--;load()};$("next").onclick=()=>{page++;load()};
+$("all").onclick=async()=>{try{(await get({keys:1})).keys.forEach(k=>sel.add(k));load()}catch(e){msg(e,1)}};
+$("none").onclick=()=>{sel.clear();load()};
+$("re").onclick=async()=>{await fetch("/api/sync",{method:"POST"});wasSyncing=true;load()};
+load();
+</script></body></html>
