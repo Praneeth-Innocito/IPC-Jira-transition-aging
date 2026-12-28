@@ -28,6 +28,7 @@ tr.sel{background:#FBFAFF}tr:last-child td{border-bottom:0}a{color:var(--ink);fo
 /* closed: green; closed-with-exception: red / orange */
 .s-Done{background:#E3F5E8;color:#1F7A3A}.s-Rejected{background:#FDE7E5;color:#C9372C}
 .s-RiskAcceptance,.s-Deviated{background:#FFE9D6;color:#B5530A}
+.fld{display:block;margin-top:3px}.fld .l{font-weight:600}.eh .fld{font-weight:500;font-size:12px;color:var(--mut);margin:0}
 .age{color:var(--mut);font-size:12px;white-space:nowrap}.age b{color:var(--ink)}
 #pager{display:flex;gap:10px;align-items:center;justify-content:center;padding:6px 0 24px;color:var(--mut)}
 #sync{height:4px;background:var(--soft);display:none}#sync i{display:block;height:100%;width:0;background:var(--pri);transition:width .3s}
@@ -35,6 +36,7 @@ tr.sel{background:#FBFAFF}tr:last-child td{border-bottom:0}a{color:var(--ink);fo
 <header><h1>Status Aging</h1>
 <input type="search" id="q" placeholder="Search key, summary, epic…" size="30">
 <select id="st"><option value="">All statuses</option></select>
+<select id="rev"><option value="">QE review: any</option><option value="1">Reviewed by QE: set</option><option value="0">Reviewed by QE: not set</option></select>
 <button id="all">Select all matching</button><button id="none">Clear</button>
 <span style="flex:1"></span><span id="cnt" style="color:var(--mut)"></span>
 <button id="re">Sync with Jira</button></header>
@@ -47,11 +49,11 @@ const $=id=>document.getElementById(id),sel=new Set();
 let page=1,pages=1,J="",timer=null,wasSyncing=false;
 const cls=s=>"s-"+s.replace(/ /g,""),esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const msg=(t,e)=>{$("msg").textContent=t;$("msg").className=e?"err":""};
-const qs=extra=>new URLSearchParams({q:$("q").value,status:$("st").value,page,size:$("size").value,...extra});
+const qs=extra=>new URLSearchParams({q:$("q").value,status:$("st").value,rev:$("rev").value,page,size:$("size").value,...extra});
 async function get(extra){const r=await(await fetch("/api/tickets?"+qs(extra))).json();if(r.error)throw r.error;return r}
 function syncBar(s){const on=s.running;$("sync").style.display=on?"block":"none";
  $("sync").firstChild.style.width=(s.total?100*s.done/s.total:5)+"%";
- if(s.error)msg("Sync failed: "+s.error,1);else if(on)msg(`${s.phase||"Syncing"}${s.total?` ${s.done}/${s.total}`:"…"} — you can browse meanwhile`);
+ if(s.error)msg("Sync failed: "+s.error,1);else if(s.warn&&!on)msg(s.warn,1);else if(on)msg(`${s.phase||"Syncing"}${s.total?` ${s.done}/${s.total}`:"…"} — you can browse meanwhile`);
  else if(wasSyncing)msg("");
  return on}
 function fillStatuses(list){if(list.join()===ST.join())return;ST=list;const cur=$("st").value;
@@ -59,20 +61,21 @@ function fillStatuses(list){if(list.join()===ST.join())return;ST=list;const cur=
 async function load(){try{const r=await get();page=r.page;pages=r.pages;J=r.jira_url;fillStatuses(r.statuses);draw(r);
  const on=syncBar(r.sync);if(on||wasSyncing){clearTimeout(timer);timer=setTimeout(load,on?1500:0)}wasSyncing=on;
  if(!on&&!r.sync.error&&!r.all)msg("No tickets found.")}catch(e){msg(e,1)}}
+const fld=(f)=>!f?"":Object.entries(f).map(([n,v])=>v?`<span class="age fld">${n}: <span class="l">${esc(v.current||"not set")}</span> ${v.days.filter(d=>d[0]!="(not set)").map(d=>`${esc(d[0])} <b>${d[1]}d</b>`).join(" · ")}</span>`:`<span class="age fld">${n}: loading history…</span>`).join("");
 const age=t=>!t.stages?'<span class="age">loading history…</span>':ST.filter(s=>t.stages[s].days!=null).map(s=>`${s} <b>${t.stages[s].days}d</b>`).join(" · ");
 function draw(r){
  $("main").innerHTML=r.groups.map(g=>{const e=g.epic,all=g.keys.length&&g.keys.every(k=>sel.has(k));
   return `<section class="epic"><div class="eh">${e?`<input type="checkbox" title="Select the epic and all its tickets" data-grp="${g.keys.join(",")}" ${all?"checked":""}>
-   <span>${e.key} · ${esc(e.summary)}</span><span class="l ${cls(e.status)}">${e.status}</span><small>${g.keys.length-1} ticket${g.keys.length==2?"":"s"}</small>`:"<span>No epic</span>"}</div>
+   <span>${e.key} · ${esc(e.summary)}</span><span class="l ${cls(e.status)}">${e.status}</span>${fld(e.fields)}<small>${g.keys.length-1} ticket${g.keys.length==2?"":"s"}</small>`:"<span>No epic</span>"}</div>
    <table><tr><th></th><th>Ticket</th><th>Summary</th><th>Status</th><th>Days per status</th></tr>${g.rows.map(row).join("")}</table></section>`}).join("")||"<p>No tickets match.</p>";
  $("pg").textContent=`Page ${r.page} of ${r.pages} · ${r.total} ticket${r.total==1?"":"s"}`;
  $("prev").disabled=r.page<=1;$("next").disabled=r.page>=r.pages;cnt()}
 const row=t=>`<tr class="${sel.has(t.key)?"sel":""}"><td><input type="checkbox" data-k="${t.key}" ${sel.has(t.key)?"checked":""}></td>
- <td><a href="${J}/browse/${t.key}" target="_blank">${t.key}</a></td><td>${esc(t.summary)}</td><td><span class="l ${cls(t.status)}">${t.status}</span></td><td class="age">${age(t)}</td></tr>`;
+ <td><a href="${J}/browse/${t.key}" target="_blank">${t.key}</a></td><td>${esc(t.summary)}</td><td><span class="l ${cls(t.status)}">${t.status}</span></td><td class="age">${age(t)}${fld(t.fields)}</td></tr>`;
 function cnt(){$("cnt").textContent=sel.size+" selected"}
 $("main").onchange=e=>{const c=e.target,ks=c.dataset.grp?c.dataset.grp.split(","):[c.dataset.k];ks.forEach(k=>c.checked?sel.add(k):sel.delete(k));load()};
 let deb;const reset=()=>{clearTimeout(deb);deb=setTimeout(()=>{page=1;load()},300)};
-$("q").oninput=reset;$("st").onchange=reset;$("size").onchange=reset;
+$("q").oninput=reset;$("rev").onchange=reset;$("st").onchange=reset;$("size").onchange=reset;
 $("prev").onclick=()=>{page--;load()};$("next").onclick=()=>{page++;load()};
 $("all").onclick=async()=>{try{(await get({keys:1})).keys.forEach(k=>sel.add(k));load()}catch(e){msg(e,1)}};
 $("none").onclick=()=>{sel.clear();load()};

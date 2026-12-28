@@ -20,30 +20,44 @@ ST = ["New", "To Do", "Ready for work", "Approved and Ready", "In Progress", "In
       "Testing Ready", "Testing", "PO Review", "Completed Implementation",
       "Ready for Approval", "Staging Ready", "Production Ready",
       "Done", "Rejected", "Risk Acceptance", "Deviated"]
+# Custom fields tracked per issue type (Initiative -> Epic -> Story). Jira field ids are discovered by name at sync time;
+# override the name or give a customfield_NNNNN id with JIRA_FIELD_QE / JIRA_FIELD_RA in .env.
+QE, RA = "Reviewed by QE", "RA Status"
+APPLIES = {"IPC Initiative": [QE], "Epic": [QE, RA], "Story": [RA]}
+FIELD_NAMES = {QE: ["Reviewed by QE"], RA: ["RA Status", "RAA Status"]}
+FIELD_ENV = {QE: "JIRA_FIELD_QE", RA: "JIRA_FIELD_RA"}
+FIDS = {}  # label -> Jira field id, filled by discover_fields()
+NOSET = "(not set)"
 CHUNK = 100  # tickets per bulk-changelog call (Jira allows up to 1000)
 
 db = json.loads(CACHE.read_text(encoding="utf-8")) if CACHE.exists() else {}  # key -> ticket record
-state = {"running": False, "phase": "", "done": 0, "total": 0, "error": None}
+state = {"running": False, "phase": "", "done": 0, "total": 0, "error": None, "warn": None}
 lock = threading.Lock()
 
 
-def creds():
+def env_all():
     env = dict(os.environ)
     f = HERE / ".env"  # KEY=VALUE lines; real environment variables win
     if f.exists():
         for line in f.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.lstrip().startswith("#"):
                 k, v = line.split("=", 1); env.setdefault(k.strip(), v.strip().strip('"\''))
+    return env
+
+
+def creds():
+    env = env_all()
     try:
         return env["JIRA_URL"].rstrip("/"), env["JIRA_USERNAME"], env["JIRA_API_TOKEN"]
     except KeyError as e:
         raise RuntimeError(f"Set {e.args[0]} in .env (JIRA_URL, JIRA_USERNAME, JIRA_API_TOKEN)")
 
 
-def jira(path, body):
+def jira(path, body=None):  # POST when body given, else GET
     url, user, tok = creds()
     auth = base64.b64encode(f"{user}:{tok}".encode()).decode()
-    req = urllib.request.Request(url + path, json.dumps(body).encode(), method="POST",
+    req = urllib.request.Request(url + path, json.dumps(body).encode() if body is not None else None,
+                                 method="POST" if body is not None else "GET",
                                  headers={"Authorization": f"Basic {auth}", "Accept": "application/json", "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=120) as r:
         return json.load(r)
@@ -54,6 +68,26 @@ def ts(s):  # "2026-12-01T18:04:22.123+0530" (search) or epoch ms (bulk changelo
     return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%f%z").astimezone(timezone.utc)
 
 
+def discover_fields():
+    """Resolve FIDS (label -> field id) from Jira's field list; unresolved fields become a warning, not a failure."""
+    env, allf, miss = env_all(), jira("/rest/api/3/field"), []
+    FIDS.clear()
+    for label, names in FIELD_NAMES.items():
+        want = [env[FIELD_ENV[label]]] if env.get(FIELD_ENV[label]) else names
+        want = [w.lower() for w in want]
+        hit = next((f["id"] for f in allf if f["id"].lower() in want or f["name"].lower() in want), None)
+        if hit: FIDS[label] = hit
+        else: miss.append(label)
+    state["warn"] = ("Jira field not found: " + ", ".join(miss) + " (set JIRA_FIELD_QE / JIRA_FIELD_RA in .env)") if miss else None
+    print("Tracked fields:", FIDS, state["warn"] or "")
+
+
+def val(x):  # Jira field value (select dict / list / string / None) -> display string or None
+    if isinstance(x, dict): return x.get("value") or x.get("name")
+    if isinstance(x, list): return ", ".join(filter(None, map(val, x))) or None
+    return x or None
+
+
 def save():
     CACHE.write_text(json.dumps(db), encoding="utf-8")
 
@@ -61,29 +95,38 @@ def save():
 def fetch_moves(keys):
     """Status moves for tickets, via the bulk changelog API (paged by nextPageToken)."""
     ids = {db[k]["id"]: k for k in keys}
-    got, token = {k: [] for k in keys}, None
+    lab = {v: l for l, v in FIDS.items()}
+    got, fgot, token = {k: [] for k in keys}, {k: {l: [] for l in FIDS} for k in keys}, None
     while True:
-        body = {"issueIdsOrKeys": list(ids.values()), "fieldIds": ["status"], "maxResults": 1000}
+        body = {"issueIdsOrKeys": list(ids.values()), "fieldIds": ["status", *FIDS.values()], "maxResults": 1000}
         if token: body["nextPageToken"] = token
         p = jira("/rest/api/3/changelog/bulkfetch", body)
         for e in p.get("issueChangeLogs", []):
             k = ids.get(str(e["issueId"]))
-            if k: got[k] += [(h["created"], it["fromString"], it["toString"]) for h in e["changeHistories"]
-                             for it in h["items"] if it.get("field") == "status"]
+            if not k: continue
+            for h in e["changeHistories"]:
+                for it in h["items"]:
+                    m = (h["created"], it.get("fromString"), it.get("toString"))
+                    if it.get("fieldId") in lab: fgot[k][lab[it["fieldId"]]].append(m)
+                    elif it.get("field") == "status": got[k].append(m)
         token = p.get("nextPageToken")
         if not token: break
     with lock:
-        for k, m in got.items(): db[k]["moves"] = sorted(m, key=lambda x: ts(x[0]))
+        for k, m in got.items():
+            db[k]["moves"] = sorted(m, key=lambda x: ts(x[0]))
+            db[k]["fm"] = {l: sorted(v, key=lambda x: ts(x[0])) for l, v in fgot[k].items()}
+            db[k]["fids"] = sorted(FIDS.values())
         save()
 
 
 def sync():
     try:
         state.update(running=True, error=None, phase="Listing tickets", done=0, total=0)
+        discover_fields()
         issues, token = [], None
         while True:
             body = {"jql": f"project = {PROJECT} ORDER BY key ASC", "maxResults": 100,
-                    "fields": ["summary", "status", "issuetype", "parent", "created", "updated"]}
+                    "fields": ["summary", "status", "issuetype", "parent", "created", "updated", *FIDS.values()]}
             if token: body["nextPageToken"] = token
             page = jira("/rest/api/3/search/jql", body); issues += page.get("issues", []); token = page.get("nextPageToken")
             if not token or page.get("isLast", True): break
@@ -92,11 +135,15 @@ def sync():
             for i in issues:
                 f, p = i["fields"], i["fields"].get("parent") or {}
                 old = db.get(i["key"]); same = old and old.get("moves") is not None and old["updated"] == f["updated"]
-                fresh[i["key"]] = {"id": i["id"], "summary": f["summary"], "status": f["status"]["name"], "type": f["issuetype"]["name"],
+                t = f["issuetype"]["name"]  # field history is stale if the tracked field ids changed since it was fetched
+                fsame = same and (t not in APPLIES or old.get("fm") is not None and old.get("fids") == sorted(FIDS.values()))
+                fresh[i["key"]] = {"id": i["id"], "summary": f["summary"], "status": f["status"]["name"], "type": t,
                                    "epic": {"key": p.get("key", ""), "summary": (p.get("fields") or {}).get("summary", "")},
-                                   "created": f["created"], "updated": f["updated"], "moves": old["moves"] if same else None}
+                                   "created": f["created"], "updated": f["updated"], "moves": old["moves"] if same else None,
+                                   "fv": {l: val(f.get(v)) for l, v in FIDS.items()},
+                                   "fm": old.get("fm", {}) if fsame else None, "fids": old.get("fids") if fsame else None}
             db.clear(); db.update(fresh); save()
-        todo = [k for k, r in db.items() if r["moves"] is None]
+        todo = [k for k, r in db.items() if r["moves"] is None or r["fm"] is None]
         state.update(phase="Loading status history", total=len(todo))
         for n in range(0, len(todo), CHUNK):
             fetch_moves(todo[n:n + CHUNK]); state["done"] = min(n + CHUNK, len(todo))
@@ -121,12 +168,30 @@ def extra_statuses(recs):
     return sorted(seen - set(ST))
 
 
+def spans(name, ent, moves, now):
+    """[(value, start, end)] from an initial value and its (time, from, to) moves."""
+    st = []
+    for t, _, to in moves:
+        t = ts(t); st.append((name, ent, t)); name, ent = to, t
+    return st + [(name, ent, now)]
+
+
+def field_days(r, label, now):
+    """Days per value of a tracked field, in order of first appearance; None while history is loading."""
+    if r.get("fm") is None: return None
+    m, cur = r["fm"].get(label, []), (r.get("fv") or {}).get(label)
+    d = {}
+    for n, a, b in spans((m[0][1] if m else cur) or NOSET, ts(r["created"]), [(t, f or NOSET, to or NOSET) for t, f, to in m], now):
+        d[n or NOSET] = d.get(n or NOSET, 0) + (b - a).total_seconds() / 86400
+    return {"current": cur, "days": [[n, round(v, 1)] for n, v in d.items()]}
+
+
+def fields_of(r, now): return {l: field_days(r, l, now) for l in APPLIES.get(r["type"], []) if l in FIDS}
+
+
 def stages(r, now, order):
     if r["moves"] is None: return None
-    name, ent, st = (r["moves"][0][1] if r["moves"] else r["status"]), ts(r["created"]), []
-    for t, _, to in r["moves"]:
-        t = ts(t); st.append((name, ent, t)); name, ent = to, t
-    st.append((name, ent, now))
+    st = spans(r["moves"][0][1] if r["moves"] else r["status"], ts(r["created"]), r["moves"], now)
     out = {}
     for s in order:
         v = [(a, b) for n, a, b in st if n == s]
@@ -135,19 +200,32 @@ def stages(r, now, order):
     return out
 
 
-def view(q, status, page, size, keys_only):
-    now = datetime.now(timezone.utc)
+def select(recs, kids, q, status, rev, headers):
+    """Matching keys. headers=False drops epics that have children (they are group headers in the UI)."""
+    q = q.lower()
+    def ok(r):  # rev: "1" = Reviewed by QE has a value, "0" = empty; only types that carry the field qualify
+        if not rev: return True
+        return QE in APPLIES.get(r["type"], []) and bool((r.get("fv") or {}).get(QE)) == (rev == "1")
+    rows = [k for k, r in recs.items() if (headers or not (r["type"] == "Epic" and k in kids))
+            and (not status or r["status"] == status) and ok(r)
+            and (not q or q in f'{k} {r["summary"]} {r["epic"]["key"]} {r["epic"]["summary"]}'.lower())]
+    rows.sort(key=lambda k: (recs[k]["epic"]["key"] or "~", int(k.rsplit("-", 1)[1])))
+    return rows
+
+
+def snapshot():
     with lock: recs = dict(db)
-    sts = ST + extra_statuses(recs)
     kids = {}
     for k, r in recs.items():
         if r["epic"]["key"]: kids.setdefault(r["epic"]["key"], []).append(k)
-    q = q.lower()
-    # rows = everything but epics that have children (those are group headers)
-    rows = [k for k, r in recs.items() if not (r["type"] == "Epic" and k in kids)
-            and (not status or r["status"] == status)
-            and (not q or q in f'{k} {r["summary"]} {r["epic"]["key"]} {r["epic"]["summary"]}'.lower())]
-    rows.sort(key=lambda k: (recs[k]["epic"]["key"] or "~", int(k.rsplit("-", 1)[1])))
+    return recs, kids
+
+
+def view(q, status, rev, page, size, keys_only):
+    now = datetime.now(timezone.utc)
+    recs, kids = snapshot()
+    sts = ST + extra_statuses(recs)
+    rows = select(recs, kids, q, status, rev, False)
     if keys_only: return {"keys": rows}
     pages = max(1, -(-len(rows) // size)); page = min(max(page, 1), pages)
     groups, order = {}, []
@@ -155,11 +233,12 @@ def view(q, status, page, size, keys_only):
         r, e = recs[k], recs[k]["epic"]["key"]
         if e not in groups:
             ep = recs.get(e)
-            groups[e] = {"epic": {"key": e, "summary": r["epic"]["summary"], "status": ep["status"] if ep else ""} if e else None,
+            groups[e] = {"epic": {"key": e, "summary": r["epic"]["summary"], "status": ep["status"] if ep else "",
+                                    "fields": fields_of(ep, now) if ep else {}} if e else None,
                          "keys": ([e] + sorted(kids[e], key=lambda x: int(x.rsplit("-", 1)[1]))) if e else [], "rows": []}
             order.append(e)
-        groups[e]["rows"].append({"key": k, "summary": r["summary"], "status": r["status"], "type": r["type"], "stages": stages(r, now, sts)})
-    return {"total": len(rows), "page": page, "pages": pages, "groups": [groups[e] for e in order], "all": len(recs), "statuses": sts}
+        groups[e]["rows"].append({"key": k, "summary": r["summary"], "status": r["status"], "type": r["type"], "stages": stages(r, now, sts), "fields": fields_of(r, now)})
+    return {"total": len(rows), "page": page, "pages": pages, "groups": [groups[e] for e in order], "all": len(recs), "statuses": sts, "qe": QE in FIDS}
 
 
 class H(BaseHTTPRequestHandler):
@@ -173,7 +252,7 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path); a = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
             if u.path == "/api/tickets":
-                r = view(a.get("q", ""), a.get("status", ""), int(a.get("page", 1)), min(int(a.get("size", 50)), 200), a.get("keys") == "1")
+                r = view(a.get("q", ""), a.get("status", ""), a.get("rev", ""), int(a.get("page", 1)), min(int(a.get("size", 50)), 200), a.get("keys") == "1")
                 return self.send(200, {**r, "sync": state, "jira_url": creds()[0]})
             if u.path == "/api/status": return self.send(200, state)
             if u.path in ("/", "/index.html"): return self.send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
