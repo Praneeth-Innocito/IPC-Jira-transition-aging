@@ -22,15 +22,19 @@ ST = ["New", "To Do", "Ready for work", "Approved and Ready", "In Progress", "In
       "Done", "Rejected", "Risk Acceptance", "Deviated"]
 # Custom fields tracked per issue type (Initiative -> Epic -> Story). Jira field ids are discovered by name at sync time;
 # override the name or give a customfield_NNNNN id with JIRA_FIELD_QE / JIRA_FIELD_RA in .env.
-QE, RA = "Reviewed by QE", "RA Status"
+QE, RA = "Reviewed by QE", "RAA Status"
 APPLIES = {"IPC Initiative": [QE], "Epic": [QE, RA], "Story": [RA]}
-FIELD_NAMES = {QE: ["Reviewed by QE"], RA: ["RA Status", "RAA Status"]}
+FIELD_NAMES = {QE: ["Reviewed by QE"], RA: ["RAA Status", "RA Status"]}
 FIELD_ENV = {QE: "JIRA_FIELD_QE", RA: "JIRA_FIELD_RA"}
 FIDS = {}  # label -> Jira field id, filled by discover_fields()
 NOSET = "(not set)"
+WI = {"IPC Initiative": "Initiative", "Epic": "Epic", "Story": "User Story"}  # Jira issue type -> work item label (others show as-is)
 CHUNK = 100  # tickets per bulk-changelog call (Jira allows up to 1000)
 
 db = json.loads(CACHE.read_text(encoding="utf-8")) if CACHE.exists() else {}  # key -> ticket record
+for _r in db.values():  # cache written before the label was renamed "RA Status" -> "RAA Status"
+    for _d in (_r.get("fm"), _r.get("fv")):
+        if _d and "RA Status" in _d: _d[RA] = _d.pop("RA Status")
 state = {"running": False, "phase": "", "done": 0, "total": 0, "error": None, "warn": None}
 lock = threading.Lock()
 
@@ -203,13 +207,15 @@ def stages(r, now, order):
     return out
 
 
-def select(recs, kids, q, status, rev, headers):
+def select(recs, kids, q, status, rev, headers, wi=""):
     """Matching keys. headers=False drops epics that have children (they are group headers in the UI)."""
     q = q.lower()
     def ok(r):  # rev: "1" = Reviewed by QE has a value, "0" = empty; only types that carry the field qualify
         if not rev: return True
         return QE in APPLIES.get(r["type"], []) and bool((r.get("fv") or {}).get(QE)) == (rev == "1")
+    headers = headers or bool(wi)  # filtering by work item must list epics even when they have children
     rows = [k for k, r in recs.items() if (headers or not (r["type"] == "Epic" and k in kids))
+            and (not wi or WI.get(r["type"], r["type"]) == wi)
             and (not status or r["status"] == status) and ok(r)
             and (not q or q in f'{k} {r["summary"]} {r["epic"]["key"]} {r["epic"]["summary"]}'.lower())]
     rows.sort(key=lambda k: (recs[k]["epic"]["key"] or "~", int(k.rsplit("-", 1)[1])))
@@ -224,27 +230,27 @@ def snapshot():
     return recs, kids
 
 
-def export_csv(q, status, rev):
+def export_csv(q, status, rev, wi=""):
     """One row per matching ticket (epics included) for Excel: current field values + days per status / field value."""
     now = datetime.now(timezone.utc)
     recs, kids = snapshot(); sts = ST + extra_statuses(recs)
     out = io.StringIO(); w = csv.writer(out)
-    w.writerow(["Key", "Type", "Summary", "Parent", "Status", f"{QE} (current)", f"{RA} (current)", *[f"Days in {s}" for s in sts],
+    w.writerow(["Key", "Work item", "Summary", "Parent", "Status", f"{QE} (current)", f"{RA} (current)", *[f"Days in {s}" for s in sts],
                 f"Days per {QE}", f"Days per {RA}"])
-    for k in select(recs, kids, q, status, rev, True):
+    for k in select(recs, kids, q, status, rev, True, wi):
         r, st, fl = recs[k], stages(recs[k], now, sts), fields_of(recs[k], now)
         per = lambda l: "; ".join(f"{n}={d}" for n, d in fl[l]["days"]) if fl.get(l) else ""
         fv = r.get("fv") or {}
-        w.writerow([k, r["type"], r["summary"], r["epic"]["key"], r["status"], fv.get(QE) or "", fv.get(RA) or "",
+        w.writerow([k, WI.get(r["type"], r["type"]), r["summary"], r["epic"]["key"], r["status"], fv.get(QE) or "", fv.get(RA) or "",
                     *[(st[s]["days"] if st and st[s]["days"] is not None else "") for s in sts], per(QE), per(RA)])
     return ("\ufeff" + out.getvalue()).encode("utf-8")  # BOM so Excel reads UTF-8
 
 
-def view(q, status, rev, page, size, keys_only):
+def view(q, status, rev, page, size, keys_only, wi=""):
     now = datetime.now(timezone.utc)
     recs, kids = snapshot()
     sts = ST + extra_statuses(recs)
-    rows = select(recs, kids, q, status, rev, False)
+    rows = select(recs, kids, q, status, rev, False, wi)
     if keys_only: return {"keys": rows}
     pages = max(1, -(-len(rows) // size)); page = min(max(page, 1), pages)
     groups, order = {}, []
@@ -252,11 +258,11 @@ def view(q, status, rev, page, size, keys_only):
         r, e = recs[k], recs[k]["epic"]["key"]
         if e not in groups:
             ep = recs.get(e)
-            groups[e] = {"epic": {"key": e, "summary": r["epic"]["summary"], "status": ep["status"] if ep else "",
+            groups[e] = {"epic": {"key": e, "summary": r["epic"]["summary"], "status": ep["status"] if ep else "", "wi": WI.get(ep["type"], ep["type"]) if ep else "",
                                     "fields": fields_of(ep, now) if ep else {}} if e else None,
                          "keys": ([e] + sorted(kids[e], key=lambda x: int(x.rsplit("-", 1)[1]))) if e else [], "rows": []}
             order.append(e)
-        groups[e]["rows"].append({"key": k, "summary": r["summary"], "status": r["status"], "type": r["type"], "stages": stages(r, now, sts), "fields": fields_of(r, now)})
+        groups[e]["rows"].append({"key": k, "summary": r["summary"], "status": r["status"], "type": r["type"], "wi": WI.get(r["type"], r["type"]), "stages": stages(r, now, sts), "fields": fields_of(r, now)})
     return {"total": len(rows), "page": page, "pages": pages, "groups": [groups[e] for e in order], "all": len(recs), "statuses": sts, "qe": QE in FIDS}
 
 
@@ -271,10 +277,10 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path); a = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
             if u.path == "/api/tickets":
-                r = view(a.get("q", ""), a.get("status", ""), a.get("rev", ""), int(a.get("page", 1)), min(int(a.get("size", 50)), 200), a.get("keys") == "1")
+                r = view(a.get("q", ""), a.get("status", ""), a.get("rev", ""), int(a.get("page", 1)), min(int(a.get("size", 50)), 200), a.get("keys") == "1", a.get("wi", ""))
                 return self.send(200, {**r, "sync": state, "jira_url": creds()[0]})
             if u.path == "/api/export.csv":
-                return self.send(200, export_csv(a.get("q", ""), a.get("status", ""), a.get("rev", "")), "text/csv; charset=utf-8")
+                return self.send(200, export_csv(a.get("q", ""), a.get("status", ""), a.get("rev", ""), a.get("wi", "")), "text/csv; charset=utf-8")
             if u.path == "/api/status": return self.send(200, state)
             if u.path in ("/", "/index.html"): return self.send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
             self.send(404, {"error": "not found"})

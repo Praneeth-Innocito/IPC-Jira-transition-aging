@@ -36,6 +36,7 @@ button.act{width:130px;white-space:nowrap}.fld{display:block;margin-top:3px}.fld
 <header><h1>Status Aging</h1>
 <input type="search" id="q" placeholder="Search key, summary, epic…" size="20">
 <select id="st"><option value="">All statuses</option></select>
+<select id="wi"><option value="">Work item: all</option><option>Initiative</option><option>Epic</option><option>User Story</option></select>
 <select id="rev"><option value="">QE review: any</option><option value="1">QE review: set</option><option value="0">QE review: not set</option></select>
 <button id="all">Select all matching</button><button id="none">Clear</button>
 <span style="flex:1"></span><span id="cnt" style="color:var(--mut)"></span>
@@ -49,7 +50,7 @@ const $=id=>document.getElementById(id),sel=new Set();
 let page=1,pages=1,J="",timer=null,wasSyncing=false;
 const cls=s=>"s-"+s.replace(/ /g,""),esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const msg=(t,e)=>{$("msg").textContent=t;$("msg").className=e?"err":""};
-const qs=extra=>new URLSearchParams({q:$("q").value,status:$("st").value,rev:$("rev").value,page,size:$("size").value,...extra});
+const qs=extra=>new URLSearchParams({q:$("q").value,status:$("st").value,rev:$("rev").value,wi:$("wi").value,page,size:$("size").value,...extra});
 async function get(extra){const r=await(await fetch("/api/tickets?"+qs(extra))).json();if(r.error)throw r.error;return r}
 function syncBar(s){const on=s.running;$("sync").style.display=on?"block":"none";
  $("sync").firstChild.style.width=(s.total?100*s.done/s.total:5)+"%";
@@ -66,16 +67,16 @@ const age=t=>!t.stages?'<span class="age">loading history…</span>':ST.filter(s
 function draw(r){
  $("main").innerHTML=r.groups.map(g=>{const e=g.epic,all=g.keys.length&&g.keys.every(k=>sel.has(k));
   return `<section class="epic"><div class="eh">${e?`<input type="checkbox" title="Select the epic and all its tickets" data-grp="${g.keys.join(",")}" ${all?"checked":""}>
-   <span>${e.key} · ${esc(e.summary)}</span><span class="l ${cls(e.status)}">${e.status}</span>${fld(e.fields)}<small>${g.keys.length-1} ticket${g.keys.length==2?"":"s"}</small>`:"<span>No epic</span>"}</div>
-   <table><tr><th></th><th>Ticket</th><th>Summary</th><th>Status</th><th>Days per status</th></tr>${g.rows.map(row).join("")}</table></section>`}).join("")||"<p>No tickets match.</p>";
+   <span class="l">${e.wi}</span><span>${e.key} · ${esc(e.summary)}</span><span class="l ${cls(e.status)}">${e.status}</span>${fld(e.fields)}<small>${g.keys.length-1} ticket${g.keys.length==2?"":"s"}</small>`:"<span>No epic</span>"}</div>
+   <table><tr><th></th><th>Ticket</th><th>Work item</th><th>Summary</th><th>Status</th><th>Days per status</th></tr>${g.rows.map(row).join("")}</table></section>`}).join("")||"<p>No tickets match.</p>";
  $("pg").textContent=`Page ${r.page} of ${r.pages} · ${r.total} ticket${r.total==1?"":"s"}`;
  $("prev").disabled=r.page<=1;$("next").disabled=r.page>=r.pages;cnt()}
 const row=t=>`<tr class="${sel.has(t.key)?"sel":""}"><td><input type="checkbox" data-k="${t.key}" ${sel.has(t.key)?"checked":""}></td>
- <td><a href="${J}/browse/${t.key}" target="_blank">${t.key}</a></td><td>${esc(t.summary)}</td><td><span class="l ${cls(t.status)}">${t.status}</span></td><td class="age">${age(t)}${fld(t.fields)}</td></tr>`;
+ <td><a href="${J}/browse/${t.key}" target="_blank">${t.key}</a></td><td><span class="l">${t.wi}</span></td><td>${esc(t.summary)}</td><td><span class="l ${cls(t.status)}">${t.status}</span></td><td class="age">${age(t)}${fld(t.fields)}</td></tr>`;
 function cnt(){$("cnt").textContent=sel.size+" selected"}
 $("main").onchange=e=>{const c=e.target,ks=c.dataset.grp?c.dataset.grp.split(","):[c.dataset.k];ks.forEach(k=>c.checked?sel.add(k):sel.delete(k));load()};
 let deb;const reset=()=>{clearTimeout(deb);deb=setTimeout(()=>{page=1;load()},300)};
-$("q").oninput=reset;$("rev").onchange=reset;$("csv").onclick=()=>{$("csv").href="/api/export.csv?"+qs()};$("st").onchange=reset;$("size").onchange=reset;
+$("q").oninput=reset;$("rev").onchange=reset;$("wi").onchange=reset;$("csv").onclick=()=>{$("csv").href="/api/export.csv?"+qs()};$("st").onchange=reset;$("size").onchange=reset;
 $("prev").onclick=()=>{page--;load()};$("next").onclick=()=>{page++;load()};
 $("all").onclick=async()=>{try{(await get({keys:1})).keys.forEach(k=>sel.add(k));load()}catch(e){msg(e,1)}};
 $("none").onclick=()=>{sel.clear();load()};
