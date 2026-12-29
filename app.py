@@ -5,7 +5,7 @@ Plain Jira REST calls, no AI/MCP. No third-party packages.
 Sync: (1) search lists every ticket (fast) -> shown at once, (2) status history comes from Jira's bulk changelog
 API, only for tickets whose `updated` changed since cache.json was written. The UI is paged server-side.
 """
-import base64, json, os, threading, urllib.request
+import base64, csv, io, json, os, threading, urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -69,17 +69,20 @@ def ts(s):  # "2026-12-01T18:04:22.123+0530" (search) or epoch ms (bulk changelo
 
 
 def discover_fields():
-    """Resolve FIDS (label -> field id) from Jira's field list; unresolved fields become a warning, not a failure."""
+    """Resolve FIDS (label -> [field ids]) from Jira's field list; unresolved fields become a warning, not a failure."""
     env, allf, miss = env_all(), jira("/rest/api/3/field"), []
     FIDS.clear()
     for label, names in FIELD_NAMES.items():
         want = [env[FIELD_ENV[label]]] if env.get(FIELD_ENV[label]) else names
         want = [w.lower() for w in want]
-        hit = next((f["id"] for f in allf if f["id"].lower() in want or f["name"].lower() in want), None)
+        hit = [f["id"] for f in allf if f["id"].lower() in want or f["name"].lower() in want]  # same name can exist as several fields
         if hit: FIDS[label] = hit
         else: miss.append(label)
     state["warn"] = ("Jira field not found: " + ", ".join(miss) + " (set JIRA_FIELD_QE / JIRA_FIELD_RA in .env)") if miss else None
     print("Tracked fields:", FIDS, state["warn"] or "")
+
+
+def fid_list(): return sorted({i for v in FIDS.values() for i in v})
 
 
 def val(x):  # Jira field value (select dict / list / string / None) -> display string or None
@@ -95,10 +98,10 @@ def save():
 def fetch_moves(keys):
     """Status moves for tickets, via the bulk changelog API (paged by nextPageToken)."""
     ids = {db[k]["id"]: k for k in keys}
-    lab = {v: l for l, v in FIDS.items()}
+    lab = {i: l for l, v in FIDS.items() for i in v}
     got, fgot, token = {k: [] for k in keys}, {k: {l: [] for l in FIDS} for k in keys}, None
     while True:
-        body = {"issueIdsOrKeys": list(ids.values()), "fieldIds": ["status", *FIDS.values()], "maxResults": 1000}
+        body = {"issueIdsOrKeys": list(ids.values()), "fieldIds": ["status", *fid_list()], "maxResults": 1000}
         if token: body["nextPageToken"] = token
         p = jira("/rest/api/3/changelog/bulkfetch", body)
         for e in p.get("issueChangeLogs", []):
@@ -115,7 +118,7 @@ def fetch_moves(keys):
         for k, m in got.items():
             db[k]["moves"] = sorted(m, key=lambda x: ts(x[0]))
             db[k]["fm"] = {l: sorted(v, key=lambda x: ts(x[0])) for l, v in fgot[k].items()}
-            db[k]["fids"] = sorted(FIDS.values())
+            db[k]["fids"] = fid_list()
         save()
 
 
@@ -126,7 +129,7 @@ def sync():
         issues, token = [], None
         while True:
             body = {"jql": f"project = {PROJECT} ORDER BY key ASC", "maxResults": 100,
-                    "fields": ["summary", "status", "issuetype", "parent", "created", "updated", *FIDS.values()]}
+                    "fields": ["summary", "status", "issuetype", "parent", "created", "updated", *fid_list()]}
             if token: body["nextPageToken"] = token
             page = jira("/rest/api/3/search/jql", body); issues += page.get("issues", []); token = page.get("nextPageToken")
             if not token or page.get("isLast", True): break
@@ -136,11 +139,11 @@ def sync():
                 f, p = i["fields"], i["fields"].get("parent") or {}
                 old = db.get(i["key"]); same = old and old.get("moves") is not None and old["updated"] == f["updated"]
                 t = f["issuetype"]["name"]  # field history is stale if the tracked field ids changed since it was fetched
-                fsame = same and (t not in APPLIES or old.get("fm") is not None and old.get("fids") == sorted(FIDS.values()))
+                fsame = same and (t not in APPLIES or old.get("fm") is not None and old.get("fids") == fid_list())
                 fresh[i["key"]] = {"id": i["id"], "summary": f["summary"], "status": f["status"]["name"], "type": t,
                                    "epic": {"key": p.get("key", ""), "summary": (p.get("fields") or {}).get("summary", "")},
                                    "created": f["created"], "updated": f["updated"], "moves": old["moves"] if same else None,
-                                   "fv": {l: val(f.get(v)) for l, v in FIDS.items()},
+                                   "fv": {l: next(filter(None, (val(f.get(i)) for i in v)), None) for l, v in FIDS.items()},
                                    "fm": old.get("fm", {}) if fsame else None, "fids": old.get("fids") if fsame else None}
             db.clear(); db.update(fresh); save()
         todo = [k for k, r in db.items() if r["moves"] is None or r["fm"] is None]
@@ -221,6 +224,22 @@ def snapshot():
     return recs, kids
 
 
+def export_csv(q, status, rev):
+    """One row per matching ticket (epics included) for Excel: current field values + days per status / field value."""
+    now = datetime.now(timezone.utc)
+    recs, kids = snapshot(); sts = ST + extra_statuses(recs)
+    out = io.StringIO(); w = csv.writer(out)
+    w.writerow(["Key", "Type", "Summary", "Parent", "Status", f"{QE} (current)", f"{RA} (current)", *[f"Days in {s}" for s in sts],
+                f"Days per {QE}", f"Days per {RA}"])
+    for k in select(recs, kids, q, status, rev, True):
+        r, st, fl = recs[k], stages(recs[k], now, sts), fields_of(recs[k], now)
+        per = lambda l: "; ".join(f"{n}={d}" for n, d in fl[l]["days"]) if fl.get(l) else ""
+        fv = r.get("fv") or {}
+        w.writerow([k, r["type"], r["summary"], r["epic"]["key"], r["status"], fv.get(QE) or "", fv.get(RA) or "",
+                    *[(st[s]["days"] if st and st[s]["days"] is not None else "") for s in sts], per(QE), per(RA)])
+    return ("\ufeff" + out.getvalue()).encode("utf-8")  # BOM so Excel reads UTF-8
+
+
 def view(q, status, rev, page, size, keys_only):
     now = datetime.now(timezone.utc)
     recs, kids = snapshot()
@@ -254,6 +273,8 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/tickets":
                 r = view(a.get("q", ""), a.get("status", ""), a.get("rev", ""), int(a.get("page", 1)), min(int(a.get("size", 50)), 200), a.get("keys") == "1")
                 return self.send(200, {**r, "sync": state, "jira_url": creds()[0]})
+            if u.path == "/api/export.csv":
+                return self.send(200, export_csv(a.get("q", ""), a.get("status", ""), a.get("rev", "")), "text/csv; charset=utf-8")
             if u.path == "/api/status": return self.send(200, state)
             if u.path in ("/", "/index.html"): return self.send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
             self.send(404, {"error": "not found"})

@@ -28,18 +28,18 @@ tr.sel{background:#FBFAFF}tr:last-child td{border-bottom:0}a{color:var(--ink);fo
 /* closed: green; closed-with-exception: red / orange */
 .s-Done{background:#E3F5E8;color:#1F7A3A}.s-Rejected{background:#FDE7E5;color:#C9372C}
 .s-RiskAcceptance,.s-Deviated{background:#FFE9D6;color:#B5530A}
-.fld{display:block;margin-top:3px}.fld .l{font-weight:600}.eh .fld{font-weight:500;font-size:12px;color:var(--mut);margin:0}
+button.act{width:130px;white-space:nowrap}.fld{display:block;margin-top:3px}.fld .l{font-weight:600}.eh .fld{font-weight:500;font-size:12px;color:var(--mut);margin:0}
 .age{color:var(--mut);font-size:12px;white-space:nowrap}.age b{color:var(--ink)}
 #pager{display:flex;gap:10px;align-items:center;justify-content:center;padding:6px 0 24px;color:var(--mut)}
 #sync{height:4px;background:var(--soft);display:none}#sync i{display:block;height:100%;width:0;background:var(--pri);transition:width .3s}
 </style></head><body>
 <header><h1>Status Aging</h1>
-<input type="search" id="q" placeholder="Search key, summary, epic…" size="30">
+<input type="search" id="q" placeholder="Search key, summary, epic…" size="20">
 <select id="st"><option value="">All statuses</option></select>
-<select id="rev"><option value="">QE review: any</option><option value="1">Reviewed by QE: set</option><option value="0">Reviewed by QE: not set</option></select>
+<select id="rev"><option value="">QE review: any</option><option value="1">QE review: set</option><option value="0">QE review: not set</option></select>
 <button id="all">Select all matching</button><button id="none">Clear</button>
 <span style="flex:1"></span><span id="cnt" style="color:var(--mut)"></span>
-<button id="re">Sync with Jira</button></header>
+<a id="csv" href="#" download="status-aging.csv"><button class="act">Export to Excel</button></a><button id="re" class="act">Sync with Jira</button></header>
 <div id="sync"><i></i></div><div id="msg">Loading…</div><main id="main"></main>
 <div id="pager"><button id="prev">‹ Prev</button><span id="pg"></span><button id="next">Next ›</button>
 <select id="size"><option>25</option><option selected>50</option><option>100</option></select> per page</div>
@@ -75,7 +75,7 @@ const row=t=>`<tr class="${sel.has(t.key)?"sel":""}"><td><input type="checkbox" 
 function cnt(){$("cnt").textContent=sel.size+" selected"}
 $("main").onchange=e=>{const c=e.target,ks=c.dataset.grp?c.dataset.grp.split(","):[c.dataset.k];ks.forEach(k=>c.checked?sel.add(k):sel.delete(k));load()};
 let deb;const reset=()=>{clearTimeout(deb);deb=setTimeout(()=>{page=1;load()},300)};
-$("q").oninput=reset;$("rev").onchange=reset;$("st").onchange=reset;$("size").onchange=reset;
+$("q").oninput=reset;$("rev").onchange=reset;$("csv").onclick=()=>{$("csv").href="/api/export.csv?"+qs()};$("st").onchange=reset;$("size").onchange=reset;
 $("prev").onclick=()=>{page--;load()};$("next").onclick=()=>{page++;load()};
 $("all").onclick=async()=>{try{(await get({keys:1})).keys.forEach(k=>sel.add(k));load()}catch(e){msg(e,1)}};
 $("none").onclick=()=>{sel.clear();load()};
