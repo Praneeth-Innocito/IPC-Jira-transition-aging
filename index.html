@@ -29,6 +29,7 @@ tr.sel{background:#FBFAFF}tr:last-child td{border-bottom:0}a{color:var(--ink);fo
 .s-Done{background:#E3F5E8;color:#1F7A3A}.s-Rejected{background:#FDE7E5;color:#C9372C}
 .s-RiskAcceptance,.s-Deviated{background:#FFE9D6;color:#B5530A}
 button.act{width:130px;white-space:nowrap}.fld{display:block;margin-top:3px}.fld .l{font-weight:600}.eh .fld{font-weight:500;font-size:12px;color:var(--mut);margin:0}
+.ini{background:#F3F0FF;border:1px solid #DCD5F7;border-radius:14px;padding:10px;margin-bottom:18px}.ini>.eh.ih{background:transparent;border:0;font-size:15px}.ini .epic{margin:0 0 10px 18px}.hb{flex:1;min-width:0}.ht{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.eh .hb .age{font-weight:500;margin-top:2px}
 .age{color:var(--mut);font-size:12px;white-space:nowrap}.age b{color:var(--ink)}
 #pager{display:flex;gap:10px;align-items:center;justify-content:center;padding:6px 0 24px;color:var(--mut)}
 #sync{height:4px;background:var(--soft);display:none}#sync i{display:block;height:100%;width:0;background:var(--pri);transition:width .3s}
@@ -64,11 +65,15 @@ async function load(){try{const r=await get();page=r.page;pages=r.pages;J=r.jira
  if(!on&&!r.sync.error&&!r.all)msg("No tickets found.")}catch(e){msg(e,1)}}
 const fld=(f)=>!f?"":Object.entries(f).map(([n,v])=>v?`<span class="age fld">${n}: <span class="l">${esc(v.current||"not set")}</span> ${v.days.filter(d=>d[0]!="(not set)").map(d=>`${esc(d[0])} <b>${d[1]}d</b>`).join(" · ")}</span>`:`<span class="age fld">${n}: loading history…</span>`).join("");
 const age=t=>!t.stages?'<span class="age">loading history…</span>':ST.filter(s=>t.stages[s].days!=null).map(s=>`${s} <b>${t.stages[s].days}d</b>`).join(" · ");
+const head=(g,c,none)=>{if(!g)return `<div class="eh ${c}"><span class="l">—</span><b>${none}</b></div>`;
+ const all=g.keys.length&&g.keys.every(k=>sel.has(k)),n=g.keys.length-(g.ext?0:1);
+ return `<div class="eh ${c}"><input type="checkbox" title="Select this item and everything under it" data-grp="${g.keys.join(",")}" ${all?"checked":""}>
+  <div class="hb"><div class="ht"><span class="l">${g.wi}</span>${g.ext?`<b>${g.key}</b>`:`<a href="${J}/browse/${g.key}" target="_blank">${g.key}</a>`}<span>${esc(g.summary)}</span>
+  ${g.status?`<span class="l ${cls(g.status)}">${g.status}</span>`:""}<small>${n} ticket${n==1?"":"s"} below</small></div>
+  ${g.ext?"":`<div class="age">${age(g)}${fld(g.fields)}</div>`}</div></div>`};
+const sec=s=>`<section class="epic">${head(s.epic,"","No epic")}${s.rows.length?`<table><tr><th></th><th>Ticket</th><th>Work item</th><th>Summary</th><th>Status</th><th>Days per status</th></tr>${s.rows.map(row).join("")}</table>`:""}</section>`;
 function draw(r){
- $("main").innerHTML=r.groups.map(g=>{const e=g.epic,all=g.keys.length&&g.keys.every(k=>sel.has(k));
-  return `<section class="epic"><div class="eh">${e?`<input type="checkbox" title="Select the epic and all its tickets" data-grp="${g.keys.join(",")}" ${all?"checked":""}>
-   <span class="l">${e.wi}</span><span>${e.key} · ${esc(e.summary)}</span><span class="l ${cls(e.status)}">${e.status}</span>${fld(e.fields)}<small>${g.keys.length-1} ticket${g.keys.length==2?"":"s"}</small>`:"<span>No epic</span>"}</div>
-   <table><tr><th></th><th>Ticket</th><th>Work item</th><th>Summary</th><th>Status</th><th>Days per status</th></tr>${g.rows.map(row).join("")}</table></section>`}).join("")||"<p>No tickets match.</p>";
+ $("main").innerHTML=r.groups.map(g=>`<section class="ini">${head(g.ini,"ih","No initiative")}${g.secs.map(sec).join("")}</section>`).join("")||"<p>No tickets match.</p>";
  $("pg").textContent=`Page ${r.page} of ${r.pages} · ${r.total} ticket${r.total==1?"":"s"}`;
  $("prev").disabled=r.page<=1;$("next").disabled=r.page>=r.pages;cnt()}
 const row=t=>`<tr class="${sel.has(t.key)?"sel":""}"><td><input type="checkbox" data-k="${t.key}" ${sel.has(t.key)?"checked":""}></td>

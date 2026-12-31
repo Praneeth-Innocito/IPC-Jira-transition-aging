@@ -5,7 +5,7 @@ Plain Jira REST calls, no AI/MCP. No third-party packages.
 Sync: (1) search lists every ticket (fast) -> shown at once, (2) status history comes from Jira's bulk changelog
 API, only for tickets whose `updated` changed since cache.json was written. The UI is paged server-side.
 """
-import base64, csv, io, json, os, threading, urllib.request
+import base64, csv, io, json, os, threading, urllib.error, urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -63,8 +63,12 @@ def jira(path, body=None):  # POST when body given, else GET
     req = urllib.request.Request(url + path, json.dumps(body).encode() if body is not None else None,
                                  method="POST" if body is not None else "GET",
                                  headers={"Authorization": f"Basic {auth}", "Accept": "application/json", "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return json.load(r)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 401: raise RuntimeError("Jira login failed (401 Unauthorized): check JIRA_USERNAME and JIRA_API_TOKEN in .env") from None
+        raise
 
 
 def ts(s):  # "2026-12-01T18:04:22.123+0530" (search) or epoch ms (bulk changelog) -> aware UTC
@@ -129,6 +133,7 @@ def fetch_moves(keys):
 def sync():
     try:
         state.update(running=True, error=None, phase="Listing tickets", done=0, total=0)
+        jira("/rest/api/3/myself")  # Jira answers search/field calls with empty results (not 401) for bad credentials, so check login first
         discover_fields()
         issues, token = [], None
         while True:
@@ -207,19 +212,34 @@ def stages(r, now, order):
     return out
 
 
-def select(recs, kids, q, status, rev, headers, wi=""):
-    """Matching keys. headers=False drops epics that have children (they are group headers in the UI)."""
-    q = q.lower()
-    def ok(r):  # rev: "1" = Reviewed by QE has a value, "0" = empty; only types that carry the field qualify
-        if not rev: return True
-        return QE in APPLIES.get(r["type"], []) and bool((r.get("fv") or {}).get(QE)) == (rev == "1")
-    headers = headers or bool(wi)  # filtering by work item must list epics even when they have children
-    rows = [k for k, r in recs.items() if (headers or not (r["type"] == "Epic" and k in kids))
-            and (not wi or WI.get(r["type"], r["type"]) == wi)
-            and (not status or r["status"] == status) and ok(r)
-            and (not q or q in f'{k} {r["summary"]} {r["epic"]["key"]} {r["epic"]["summary"]}'.lower())]
-    rows.sort(key=lambda k: (recs[k]["epic"]["key"] or "~", int(k.rsplit("-", 1)[1])))
-    return rows
+INI, EPIC = "IPC Initiative", "Epic"
+BIG = 1 << 60
+num = lambda k: int(k.rsplit("-", 1)[1])
+
+
+def place(recs):
+    """key -> (initiative key, epic key) found by walking parents. A parent missing from the data (other project) is taken as an epic."""
+    out = {}
+    for k, r in recs.items():
+        ini = epic = ""; p, hops = r["epic"]["key"], 0
+        while p and hops < 4:
+            pr = recs.get(p)
+            if not pr:
+                if not epic and r["type"] not in (EPIC, INI): epic = p
+                break
+            if pr["type"] == INI: ini = p
+            elif pr["type"] == EPIC and not epic and r["type"] != EPIC: epic = p
+            p, hops = pr["epic"]["key"], hops + 1
+        out[k] = (ini, epic)
+    return out
+
+
+def order(k, r, ini, epic):
+    """Hierarchy order: initiative, its epics (each followed by its tickets), then the initiative's no-epic tickets; no-initiative last."""
+    if r["type"] == INI: return (num(k), -1, "", 0, num(k))
+    i = num(ini) if ini else BIG
+    if r["type"] == EPIC: return (i, num(k), k, 0, num(k))
+    return (i, num(epic) if epic else BIG, epic, 1, num(k))
 
 
 def snapshot():
@@ -227,43 +247,72 @@ def snapshot():
     kids = {}
     for k, r in recs.items():
         if r["epic"]["key"]: kids.setdefault(r["epic"]["key"], []).append(k)
-    return recs, kids
+    return recs, kids, place(recs)
+
+
+def select(recs, pl, q, status, rev, wi=""):
+    """Matching keys in hierarchy order (initiatives and epics are items too)."""
+    q = q.lower()
+    def ok(r):  # rev: "1" = Reviewed by QE has a value, "0" = empty; only types that carry the field qualify
+        if not rev: return True
+        return QE in APPLIES.get(r["type"], []) and bool((r.get("fv") or {}).get(QE)) == (rev == "1")
+    rows = [k for k, r in recs.items() if (not wi or WI.get(r["type"], r["type"]) == wi)
+            and (not status or r["status"] == status) and ok(r)
+            and (not q or q in f'{k} {r["summary"]} {r["epic"]["key"]} {r["epic"]["summary"]}'.lower())]
+    rows.sort(key=lambda k: order(k, recs[k], *pl[k]))
+    return rows
 
 
 def export_csv(q, status, rev, wi=""):
-    """One row per matching ticket (epics included) for Excel: current field values + days per status / field value."""
+    """One row per matching ticket in hierarchy order, for Excel: current field values + days per status / field value."""
     now = datetime.now(timezone.utc)
-    recs, kids = snapshot(); sts = ST + extra_statuses(recs)
+    recs, kids, pl = snapshot(); sts = ST + extra_statuses(recs)
     out = io.StringIO(); w = csv.writer(out)
-    w.writerow(["Key", "Work item", "Summary", "Parent", "Status", f"{QE} (current)", f"{RA} (current)", *[f"Days in {s}" for s in sts],
+    w.writerow(["Key", "Work item", "Summary", "Initiative", "Epic", "Status", f"{QE} (current)", f"{RA} (current)", *[f"Days in {s}" for s in sts],
                 f"Days per {QE}", f"Days per {RA}"])
-    for k in select(recs, kids, q, status, rev, True, wi):
+    for k in select(recs, pl, q, status, rev, wi):
         r, st, fl = recs[k], stages(recs[k], now, sts), fields_of(recs[k], now)
         per = lambda l: "; ".join(f"{n}={d}" for n, d in fl[l]["days"]) if fl.get(l) else ""
         fv = r.get("fv") or {}
-        w.writerow([k, WI.get(r["type"], r["type"]), r["summary"], r["epic"]["key"], r["status"], fv.get(QE) or "", fv.get(RA) or "",
+        w.writerow([k, WI.get(r["type"], r["type"]), r["summary"], *pl[k], r["status"], fv.get(QE) or "", fv.get(RA) or "",
                     *[(st[s]["days"] if st and st[s]["days"] is not None else "") for s in sts], per(QE), per(RA)])
     return ("\ufeff" + out.getvalue()).encode("utf-8")  # BOM so Excel reads UTF-8
 
 
 def view(q, status, rev, page, size, keys_only, wi=""):
     now = datetime.now(timezone.utc)
-    recs, kids = snapshot()
+    recs, kids, pl = snapshot()
     sts = ST + extra_statuses(recs)
-    rows = select(recs, kids, q, status, rev, False, wi)
+    rows = select(recs, pl, q, status, rev, wi)
     if keys_only: return {"keys": rows}
     pages = max(1, -(-len(rows) // size)); page = min(max(page, 1), pages)
-    groups, order = {}, []
+
+    def below(k):  # every descendant key (for the select-all checkbox on a header)
+        out, todo = [], list(kids.get(k, []))
+        while todo:
+            c = todo.pop(); out.append(c); todo += kids.get(c, [])
+        return out
+
+    def head(k, via=None):  # section header for an initiative / epic; `via` = a child, used when the parent is not in the data
+        r = recs.get(k)
+        if not r:
+            return {"key": k, "summary": via["epic"]["summary"], "status": "", "wi": "Epic", "ext": True, "keys": below(k), "stages": None, "fields": {}}
+        return {"key": k, "summary": r["summary"], "status": r["status"], "wi": WI.get(r["type"], r["type"]), "keys": [k, *below(k)],
+                "stages": stages(r, now, sts), "fields": fields_of(r, now)}
+
+    groups = {}  # initiative key ("" = none) -> {"ini": header, "secs": {epic key ("" = none) -> {"epic": header, "rows": []}}}
     for k in rows[(page - 1) * size: page * size]:
-        r, e = recs[k], recs[k]["epic"]["key"]
-        if e not in groups:
-            ep = recs.get(e)
-            groups[e] = {"epic": {"key": e, "summary": r["epic"]["summary"], "status": ep["status"] if ep else "", "wi": WI.get(ep["type"], ep["type"]) if ep else "",
-                                    "fields": fields_of(ep, now) if ep else {}} if e else None,
-                         "keys": ([e] + sorted(kids[e], key=lambda x: int(x.rsplit("-", 1)[1]))) if e else [], "rows": []}
-            order.append(e)
-        groups[e]["rows"].append({"key": k, "summary": r["summary"], "status": r["status"], "type": r["type"], "wi": WI.get(r["type"], r["type"]), "stages": stages(r, now, sts), "fields": fields_of(r, now)})
-    return {"total": len(rows), "page": page, "pages": pages, "groups": [groups[e] for e in order], "all": len(recs), "statuses": sts, "qe": QE in FIDS}
+        r, (ini, epic) = recs[k], pl[k]
+        if r["type"] == INI: ini = k
+        if r["type"] == EPIC: epic = k
+        g = groups.setdefault(ini, {"ini": head(ini) if ini else None, "secs": {}})
+        if r["type"] == INI: continue  # the initiative item only creates its group
+        sec = g["secs"].setdefault(epic, {"epic": head(epic, r) if epic else None, "rows": []})
+        if r["type"] != EPIC:
+            sec["rows"].append({"key": k, "summary": r["summary"], "status": r["status"], "type": r["type"], "wi": WI.get(r["type"], r["type"]),
+                                "stages": stages(r, now, sts), "fields": fields_of(r, now)})
+    out = [{"ini": g["ini"], "secs": list(g["secs"].values())} for g in groups.values()]
+    return {"total": len(rows), "page": page, "pages": pages, "groups": out, "all": len(recs), "statuses": sts, "qe": QE in FIDS}
 
 
 class H(BaseHTTPRequestHandler):
